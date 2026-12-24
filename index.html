@@ -164,7 +164,7 @@ $('bFind').onclick=findAsg;$('cls').addEventListener('keydown',e=>{if(e.key==='E
 async function findAsg(want){if(typeof want!=='string')want='';const c=$('cls').value.trim(),m=$('findMsg'),L=$('asgList');L.innerHTML='';
   if(!c){m.textContent='請先輸入班級。';return}store.set('lqc-cls',c);m.textContent='尋找中……';
   try{await ensureUser();const s=await F.getDocs(F.query(F.collection(db,'assignments'),F.where('cls','==',c)));
-    const list=s.docs.map(d=>({id:d.id,...d.data()})).filter(a=>a.open).sort((a,b)=>(b.ts||0)-(a.ts||0));
+    const seen=new Set(),list=s.docs.map(d=>({id:d.id,...d.data()})).filter(a=>a.open).sort((a,b)=>(b.ts||0)-(a.ts||0)).filter(a=>!seen.has(a.pid)&&seen.add(a.pid));
     m.textContent=list.length?`${c} 班有 ${list.length} 份作業：`:`${c} 班現在沒有開放的作業。`;
     L.innerHTML=list.map(a=>`<div class="item"><b>${esc(a.title)}</b><div class="hint">${esc(a.meta||'')}</div><div class="row"><button type="button" class="pri" data-open="${esc(a.id)}">開始寫</button></div></div>`).join('');
     L.querySelectorAll('[data-open]').forEach(b=>b.onclick=()=>openAsg(list.find(a=>a.id===b.dataset.open)));
@@ -249,6 +249,11 @@ async function loadBank(){const L=$('bankList'),m=$('bankMsg');if(!isT)return;
 $('bankList').onclick=async e=>{const t=e.target,ds=t.dataset;
   if(ds.pv){const p=BANK.find(x=>x.id===ds.pv);try{const [k,imgs]=await Promise.all([F.getDoc(F.doc(db,'keys',p.id)),loadImgs(p.id,p.imgs)]);showPreview(p.title,JSON.parse(p.body),imgs,k.exists()?JSON.parse(k.data().body):null)}catch(er){$('bm-'+p.id).textContent='打不開：'+errT(er)}}
   if(ds.as){const p=BANK.find(x=>x.id===ds.as),c=document.querySelector(`[data-cl="${CSS.escape(p.id)}"]`).value.trim(),m=$('bm-'+p.id);if(!c){m.textContent='請先輸入班級。';return}store.set('lqc-tcls',c);
+    if(t.dataset.busy)return;t.dataset.busy=1;
+    try{const ex=(await F.getDocs(F.query(F.collection(db,'assignments'),F.where('cls','==',c)))).docs.map(d=>({id:d.id,...d.data()})).filter(a=>a.pid===p.id).sort((a,b)=>(b.ts||0)-(a.ts||0));
+      if(ex.length){const a=ex[0];if(!a.open)await F.updateDoc(F.doc(db,'assignments',a.id),{open:true});ASG=null;
+        m.textContent=`這份題已經派給 ${c} 班了，沒有再派一份${a.open?'':'（原本關閉，已重新開放）'}。`;showQr(`${c} 班・${p.title}`,'學生掃描就直接進到這份作業',stuUrl({cls:c,id:a.id}));return}}
+    catch(er){m.textContent='派題沒有成功：'+errT(er);return}finally{delete t.dataset.busy}
     const aid='a'+Date.now().toString(36)+Math.random().toString(36).slice(2,5);
     try{await F.setDoc(F.doc(db,'assignments',aid),{pid:p.id,cls:c,title:p.title,meta:p.meta,open:true,ts:Date.now()});m.textContent=`已派給 ${c} 班。學生掃 QR code，或打開這個網址輸入「${c}」就看得到。`;ASG=null;showQr(`${c} 班・${p.title}`,'學生掃描就直接進到這份作業',stuUrl({cls:c,id:aid}))}catch(er){m.textContent='派題沒有成功：'+errT(er)}}
   if(ds.del){const p=BANK.find(x=>x.id===ds.del),m=$('bm-'+p.id);if(!t.dataset.arm){t.dataset.arm=1;t.textContent='再按一次確定刪除';setTimeout(()=>{delete t.dataset.arm;t.textContent='刪除'},4000);return}
@@ -278,8 +283,19 @@ let ASG=null;
 $('bReloadAsg').onclick=()=>{ASG=null;loadAsg()};
 async function loadAsg(){const L=$('tAsgList'),m=$('asgMsg');if(!isT)return;
   if(!ASG){m.textContent='讀取作業中……';try{const s=await F.getDocs(F.collection(db,'assignments'));ASG=s.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>b.ts-a.ts)}catch(e){m.textContent='作業讀不到：'+errT(e);return}}
-  m.textContent=ASG.length?'':'還沒有派作業。';
-  L.innerHTML=ASG.map(a=>`<div class="item"><b>${esc(a.cls)} 班・${esc(a.title)}</b><div class="hint">${a.open?'開放作答中':'已關閉'}・${new Date(a.ts).toLocaleString('zh-TW')}</div><div class="row"><button type="button" class="small pri" data-gr="${esc(a.id)}">看作答與批改</button><button type="button" class="small" data-qr="${esc(a.id)}">📱 QR code</button><button type="button" class="small" data-tog="${esc(a.id)}">${a.open?'關閉作答':'重新開放'}</button><button type="button" class="small" data-adel="${esc(a.id)}">刪除作業</button></div></div>`).join('')}
+  const gk=a=>a.pid+'|'+a.cls,cnt={};ASG.forEach(a=>cnt[gk(a)]=(cnt[gk(a)]||0)+1);const dup=ASG.filter(a=>cnt[gk(a)]>1).length;
+  m.innerHTML=ASG.length?(dup?`有同一份題重複派給同一班（共 ${dup} 份標了「重複」）。<button type="button" class="small pri" id="bDedupe">清掉重複的作業</button>`:''):'還沒有派作業。';
+  if(dup)$('bDedupe').onclick=dedupe;
+  L.innerHTML=ASG.map(a=>`<div class="item"><b>${esc(a.cls)} 班・${esc(a.title)}</b>${cnt[gk(a)]>1?' <span class="tag">重複</span>':''}<div class="hint">${a.open?'開放作答中':'已關閉'}・${new Date(a.ts).toLocaleString('zh-TW')}</div><div class="row"><button type="button" class="small pri" data-gr="${esc(a.id)}">看作答與批改</button><button type="button" class="small" data-qr="${esc(a.id)}">📱 QR code</button><button type="button" class="small" data-tog="${esc(a.id)}">${a.open?'關閉作答':'重新開放'}</button><button type="button" class="small" data-adel="${esc(a.id)}">刪除作業</button></div></div>`).join('')}
+async function dedupe(){const b=$('bDedupe'),m=$('asgMsg');b.disabled=true;
+  const g={};ASG.forEach(a=>{(g[a.pid+'|'+a.cls]=g[a.pid+'|'+a.cls]||[]).push(a)});let del=0,kept=0;
+  try{for(const list of Object.values(g)){if(list.length<2)continue;m.textContent='檢查學生作答中……';
+      for(const a of list)a.n=(await F.getDocs(F.query(F.collection(db,'subs'),F.where('aid','==',a.id)))).size;
+      list.sort((x,y)=>(y.n-x.n)||((y.ts||0)-(x.ts||0)));const keep=list[0];
+      for(const a of list.slice(1)){if(a.n){kept++;continue}await F.deleteDoc(F.doc(db,'assignments',a.id));del++}
+      if(!keep.open&&list.some(a=>a.open))await F.updateDoc(F.doc(db,'assignments',keep.id),{open:true})}
+    ASG=null;await loadAsg();$('asgMsg').textContent=`已清掉 ${del} 份沒人寫的重複作業。`+(kept?`還有 ${kept} 份重複的已經有學生交卷，先留著，請按「看作答與批改」處理後再刪。`:'')+($('asgMsg').querySelector('button')?'':'')}
+  catch(e){b.disabled=false;m.textContent='清除沒有完成：'+errT(e)}}
 $('tAsgList').onclick=async e=>{const t=e.target,ds=t.dataset;
   if(ds.tog){const a=ASG.find(x=>x.id===ds.tog);try{await F.updateDoc(F.doc(db,'assignments',a.id),{open:!a.open});a.open=!a.open;loadAsg()}catch(er){$('asgMsg').textContent='沒有改成功：'+errT(er)}}
   if(ds.gr)openGrade(ASG.find(x=>x.id===ds.gr));
